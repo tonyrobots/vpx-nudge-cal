@@ -14,7 +14,7 @@ from enum import Enum, auto
 
 import pygame
 
-from devices import InputDevice, enumerate_devices
+from devices import InputDevice, _HID_AVAILABLE, enumerate_devices
 from peak_detect import (
     PeakDetector,
     SlapSaveDetector,
@@ -27,8 +27,8 @@ from peak_detect import (
 # Constants
 # ---------------------------------------------------------------------------
 
-WINDOW_WIDTH = 800
-WINDOW_HEIGHT = 600
+WINDOW_WIDTH = 1000
+WINDOW_HEIGHT = 700
 FPS = 60
 
 BG_COLOR = (30, 30, 40)
@@ -53,6 +53,7 @@ TOP_ZONE_RATIO = 0.60
 
 class CalibrationStep(Enum):
     SELECT_DEVICE = auto()
+    SELECT_SENSOR_TYPE = auto()
     SELECT_AXES = auto()
     REST = auto()
     NUDGE_FORWARD = auto()
@@ -65,6 +66,7 @@ class CalibrationStep(Enum):
 # Step ordering used for advance/go-back navigation
 STEP_ORDER = [
     CalibrationStep.SELECT_DEVICE,
+    CalibrationStep.SELECT_SENSOR_TYPE,
     CalibrationStep.SELECT_AXES,
     CalibrationStep.REST,
     CalibrationStep.NUDGE_FORWARD,
@@ -83,7 +85,7 @@ STEP_ORDER = [
 class CalibrationApp:
     def __init__(self):
         # --- display ---
-        self.screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+        self.screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.RESIZABLE)
         pygame.display.set_caption("VPX Nudge Calibration Tool")
         self.clock = pygame.time.Clock()
 
@@ -97,12 +99,16 @@ class CalibrationApp:
         self.selected_device: InputDevice | None = None
         self.device_cursor: int = 0  # keyboard highlight index in SELECT_DEVICE
 
+        # --- sensor type ---
+        self.sensor_type: str = "Acceleration"  # "Acceleration" or "Velocity"
+        self._sensor_type_cursor: int = 0  # 0=Acceleration, 1=Velocity
+
         # --- axis selection ---
         self.x_axis: str | None = None
         self.y_axis: str | None = None
         self.z_axis: str | None = None
-        # Which axis slot is being selected (0 = X, 1 = Y)
-        self._axis_pick_slot: int = 0
+        self._needs_axis_picker: bool = False
+        self._axis_pick_slot: int = 0  # 0=X, 1=Y
 
         # --- waveform history: deque of (timestamp, ax, ay, az) ---
         # 3 seconds of history at 60 fps = 180 samples
@@ -110,6 +116,9 @@ class CalibrationApp:
 
         # --- detected peaks for waveform overlay ---
         self.detected_peaks: list[Peak] = []
+
+        # --- last detected peak (for magnitude display) ---
+        self._last_peak: Peak | None = None
 
         # --- calibration data ---
         self.noise_samples: list[tuple[float, float]] = []
@@ -119,8 +128,9 @@ class CalibrationApp:
         self.slap_pairs: list[SlapSavePair] = []
         self.results: dict | None = None
 
-        # --- sub-step: 0=gentle, 1=medium, 2=sharp ---
+        # --- nudge sub-step tracking (0=gentle, 1=medium, 2=sharp) ---
         self.sub_step: int = 0
+        self._current_sub_peaks: list[Peak] = []
 
         # --- REST timing ---
         self._rest_start: float = 0.0
@@ -188,6 +198,12 @@ class CalibrationApp:
                 self._rescan_devices()
                 continue
 
+            # --- window resize ---
+            if event.type in (pygame.VIDEORESIZE, pygame.WINDOWRESIZED):
+                if event.type == pygame.VIDEORESIZE:
+                    self.screen = pygame.display.set_mode((event.w, event.h), pygame.RESIZABLE)
+                continue
+
             if event.type == pygame.KEYDOWN:
                 self._handle_keydown(event)
 
@@ -212,6 +228,9 @@ class CalibrationApp:
         if self.step == CalibrationStep.SELECT_DEVICE:
             self._keydown_select_device(key)
 
+        elif self.step == CalibrationStep.SELECT_SENSOR_TYPE:
+            self._keydown_select_sensor_type(key)
+
         elif self.step == CalibrationStep.SELECT_AXES:
             self._keydown_select_axes(key)
 
@@ -222,11 +241,121 @@ class CalibrationApp:
             CalibrationStep.NUDGE_FORWARD,
             CalibrationStep.NUDGE_LEFT,
             CalibrationStep.NUDGE_RIGHT,
-            CalibrationStep.SLAP_SAVE,
         ):
-            # Space/Enter manually advance (useful for testing without sensor)
             if key in (pygame.K_SPACE, pygame.K_RETURN):
-                self.advance_step()
+                self._advance_nudge_sub_step()
+
+        elif self.step == CalibrationStep.SLAP_SAVE:
+            if key in (pygame.K_SPACE, pygame.K_RETURN):
+                if len(self.slap_pairs) >= 1:
+                    self.advance_step()
+
+    def _current_nudge_peaks(self) -> list[Peak]:
+        """Return the accumulated direction list (all sub-steps so far)."""
+        if self.step == CalibrationStep.NUDGE_FORWARD:
+            return self.forward_peaks
+        elif self.step == CalibrationStep.NUDGE_LEFT:
+            return self.left_peaks
+        elif self.step == CalibrationStep.NUDGE_RIGHT:
+            return self.right_peaks
+        return []
+
+    def _advance_nudge_sub_step(self) -> None:
+        """Commit current sub-step peaks and move to next sub-step or next step."""
+        if len(self._current_sub_peaks) < 1:
+            return
+        direction_list = self._current_nudge_peaks()
+        direction_list.extend(self._current_sub_peaks)
+        self._current_sub_peaks.clear()
+        if self.sub_step < 2:
+            self.sub_step += 1
+            self._last_peak = None
+        else:
+            self.sub_step = 0
+            self.advance_step()
+
+    def _keydown_select_sensor_type(self, key: int) -> None:
+        options = ["Acceleration", "Velocity"]
+        if key == pygame.K_UP:
+            self._sensor_type_cursor = max(0, self._sensor_type_cursor - 1)
+        elif key == pygame.K_DOWN:
+            self._sensor_type_cursor = min(len(options) - 1, self._sensor_type_cursor + 1)
+        elif key == pygame.K_1:
+            self._sensor_type_cursor = 0
+            self._confirm_sensor_type()
+        elif key == pygame.K_2:
+            self._sensor_type_cursor = 1
+            self._confirm_sensor_type()
+        elif key in (pygame.K_RETURN, pygame.K_SPACE):
+            self._confirm_sensor_type()
+
+    def _confirm_sensor_type(self) -> None:
+        options = ["Acceleration", "Velocity"]
+        self.sensor_type = options[self._sensor_type_cursor]
+        self._assign_axes()
+        if self._needs_axis_picker:
+            self.advance_step()  # goes to SELECT_AXES
+        else:
+            self.advance_step()  # goes to SELECT_AXES
+            self.advance_step()  # skips to REST
+
+    def _assign_axes(self) -> None:
+        """Assign x/y/z axes based on device type, sensor type, and axis count."""
+        if self.selected_device is None:
+            return
+        from devices import OpenPinDevDevice
+        axis_names = list(self.selected_device.get_axes().keys())
+        n = len(axis_names)
+
+        if isinstance(self.selected_device, OpenPinDevDevice):
+            if self.sensor_type == "Velocity":
+                self.x_axis = "Vel X"
+                self.y_axis = "Vel Y"
+            else:
+                self.x_axis = "Accel X"
+                self.y_axis = "Accel Y"
+            self.z_axis = None
+            self._needs_axis_picker = False
+
+        elif n <= 2:
+            # Only 2 axes available — use them regardless of sensor type
+            self.x_axis = axis_names[0] if n > 0 else None
+            self.y_axis = axis_names[1] if n > 1 else None
+            self.z_axis = None
+            self._needs_axis_picker = False
+
+        elif n <= 4:
+            # 3-4 axes: standard gamepad convention
+            # Acceleration = axes 0/1 (X/Y = left stick)
+            # Velocity = axes 2/3 (Rx/Ry = right stick) if available, else 0/1
+            if self.sensor_type == "Acceleration":
+                self.x_axis = axis_names[0]
+                self.y_axis = axis_names[1]
+                self.z_axis = axis_names[2] if n > 2 else None
+            else:  # Velocity
+                if n >= 4:
+                    self.x_axis = axis_names[2]
+                    self.y_axis = axis_names[3]
+                    self.z_axis = axis_names[0]  # show accel X as diagnostic Z
+                else:
+                    # Only 3 axes, can't distinguish — use first two
+                    self.x_axis = axis_names[0]
+                    self.y_axis = axis_names[1]
+                    self.z_axis = axis_names[2]
+            self._needs_axis_picker = False
+
+        else:
+            # 5+ axes: ambiguous mapping, need user to pick
+            # Default guess: same as 4-axis logic
+            if self.sensor_type == "Acceleration":
+                self.x_axis = axis_names[0]
+                self.y_axis = axis_names[1]
+                self.z_axis = axis_names[2] if n > 2 else None
+            else:  # Velocity
+                self.x_axis = axis_names[2] if n > 2 else axis_names[0]
+                self.y_axis = axis_names[3] if n > 3 else axis_names[1]
+                self.z_axis = axis_names[0]
+            self._needs_axis_picker = True
 
     def _keydown_select_device(self, key: int) -> None:
         if key == pygame.K_UP:
@@ -242,15 +371,6 @@ class CalibrationApp:
             idx = key - pygame.K_1
             self._select_device_at(idx)
 
-    def _keydown_select_axes(self, key: int) -> None:
-        if self.selected_device is None:
-            return
-        axis_names = list(self.selected_device.get_axes().keys())
-        if pygame.K_1 <= key <= pygame.K_9:
-            idx = key - pygame.K_1
-            if idx < len(axis_names):
-                self._pick_axis(axis_names[idx])
-
     def _keydown_results(self, key: int) -> None:
         if key == pygame.K_c:
             self._copy_results()
@@ -261,14 +381,24 @@ class CalibrationApp:
 
     def _handle_mouse(self, event: pygame.event.Event) -> None:
         mx, my = event.pos
+        w = self.screen.get_width()
 
         if self.step == CalibrationStep.SELECT_DEVICE:
-            # Click on device row
             for i, _dev in enumerate(self.devices):
                 row_y = 80 + i * 36
-                rect = pygame.Rect(20, row_y, WINDOW_WIDTH - 40, 32)
+                rect = pygame.Rect(20, row_y, w - 40, 32)
                 if rect.collidepoint(mx, my):
                     self._select_device_at(i)
+                    return
+
+        elif self.step == CalibrationStep.SELECT_SENSOR_TYPE:
+            options = ["Acceleration", "Velocity"]
+            for i in range(len(options)):
+                row_y = 80 + i * 48
+                rect = pygame.Rect(18, row_y - 2, w - 36, 42)
+                if rect.collidepoint(mx, my):
+                    self._sensor_type_cursor = i
+                    self._confirm_sensor_type()
                     return
 
         elif self.step == CalibrationStep.SELECT_AXES:
@@ -276,34 +406,11 @@ class CalibrationApp:
                 return
             axis_names = list(self.selected_device.get_axes().keys())
             for i, name in enumerate(axis_names):
-                row_y = 80 + i * 36
-                rect = pygame.Rect(20, row_y, WINDOW_WIDTH - 40, 32)
+                row_y = 120 + i * 36
+                rect = pygame.Rect(20, row_y, w - 40, 32)
                 if rect.collidepoint(mx, my):
                     self._pick_axis(name)
                     return
-
-    # -----------------------------------------------------------------------
-    # Axis picking helpers
-    # -----------------------------------------------------------------------
-
-    def _pick_axis(self, axis_name: str) -> None:
-        """Assign the named axis to the current pick slot (X then Y)."""
-        if self._axis_pick_slot == 0:
-            self.x_axis = axis_name
-            self._axis_pick_slot = 1
-        elif self._axis_pick_slot == 1:
-            # Reject if same as X
-            if axis_name == self.x_axis:
-                self._status_msg = "Y axis must differ from X axis"
-                return
-            self.y_axis = axis_name
-            # Auto-select Z: first axis that is neither X nor Y
-            if self.selected_device:
-                for name in self.selected_device.get_axes():
-                    if name not in (self.x_axis, self.y_axis):
-                        self.z_axis = name
-                        break
-            self.advance_step()
 
     # -----------------------------------------------------------------------
     # Device selection
@@ -315,24 +422,7 @@ class CalibrationApp:
         idx = max(0, min(idx, len(self.devices) - 1))
         self.device_cursor = idx
         self.selected_device = self.devices[idx]
-        # Auto-select axes for OpenPinDev or 2-axis devices
-        axis_names = list(self.selected_device.get_axes().keys())
-        from devices import OpenPinDevDevice
-        if isinstance(self.selected_device, OpenPinDevDevice) and "Accel X" in axis_names and "Accel Y" in axis_names:
-            self.x_axis = "Accel X"
-            self.y_axis = "Accel Y"
-            self.advance_step()
-            self.advance_step()  # skip SELECT_AXES
-            return
-
-        if len(axis_names) == 2:
-            self.x_axis = axis_names[0]
-            self.y_axis = axis_names[1]
-            self.z_axis = None
-            self.advance_step()
-            self.advance_step()  # skip SELECT_AXES
-            return
-
+        # Axis assignment deferred until sensor type is chosen in SELECT_SENSOR_TYPE
         self.advance_step()
 
     # -----------------------------------------------------------------------
@@ -364,7 +454,6 @@ class CalibrationApp:
             self._update_results()
 
     def _append_waveform(self) -> None:
-        """Read current axis values and push a sample onto the waveform deque."""
         if self.selected_device is None:
             return
         ax = self._read_axis(self.x_axis)
@@ -373,7 +462,6 @@ class CalibrationApp:
         self.waveform.append((time.monotonic(), ax, ay, az))
 
     def _read_axis(self, axis_name: str | None) -> float:
-        """Return the current value of a named axis, or 0.0 if unavailable."""
         if axis_name is None or self.selected_device is None:
             return 0.0
         return self.selected_device.get_axes().get(axis_name, 0.0)
@@ -385,7 +473,6 @@ class CalibrationApp:
         self.noise_samples.append((ax, ay))
 
         if elapsed >= REST_DURATION_S:
-            # Build peak detector with threshold = 3× peak noise level
             all_noise = [abs(v) for pair in self.noise_samples for v in pair]
             noise_peak = max(all_noise) if all_noise else 0.01
             threshold = max(noise_peak * 3, 0.01)
@@ -401,19 +488,13 @@ class CalibrationApp:
         peak = self._peak_detector.feed(int(time.monotonic() * 1000), ax, ay)
         if peak is not None:
             self._store_peak(peak)
+            self._last_peak = peak
             self._peak_flash_timer = self._peak_flash_duration
-            self.sub_step += 1
-            if self.sub_step >= 3:
-                self.sub_step = 0
-                self.advance_step()
 
     def _store_peak(self, peak: Peak) -> None:
-        if self.step == CalibrationStep.NUDGE_FORWARD:
-            self.forward_peaks.append(peak)
-        elif self.step == CalibrationStep.NUDGE_LEFT:
-            self.left_peaks.append(peak)
-        elif self.step == CalibrationStep.NUDGE_RIGHT:
-            self.right_peaks.append(peak)
+        # Accumulate into current sub-step buffer; flushed to direction list on sub-step advance
+        self._current_sub_peaks.append(peak)
+        # Always add to waveform overlay list
         self.detected_peaks.append(peak)
 
     def _update_slap(self) -> None:
@@ -424,9 +505,8 @@ class CalibrationApp:
         pair = self._slap_detector.feed(int(time.monotonic() * 1000), ax, ay)
         if pair is not None:
             self.slap_pairs.append(pair)
+            self._last_peak = pair.peak2
             self._peak_flash_timer = self._peak_flash_duration
-            if len(self.slap_pairs) >= 3:
-                self.advance_step()
 
     def _update_results(self) -> None:
         if not self._results_computed:
@@ -466,61 +546,77 @@ class CalibrationApp:
         self._on_step_enter()
 
     def _on_step_enter(self) -> None:
-        """Called whenever we enter a new step."""
         if self.step == CalibrationStep.REST:
             self._rest_start = time.monotonic()
             self.noise_samples.clear()
         elif self.step == CalibrationStep.RESULTS:
             self._results_computed = False
             self.results = None
+        elif self.step in (
+            CalibrationStep.NUDGE_FORWARD,
+            CalibrationStep.NUDGE_LEFT,
+            CalibrationStep.NUDGE_RIGHT,
+        ):
+            self.sub_step = 0
+            self._current_sub_peaks.clear()
+        self._last_peak = None
 
     def _clear_step_data(self, step: CalibrationStep) -> None:
-        """Wipe accumulated data for a step so retry/back works cleanly."""
-        if step == CalibrationStep.REST:
+        if step == CalibrationStep.SELECT_SENSOR_TYPE:
+            self.sensor_type = "Acceleration"
+            self._sensor_type_cursor = 0
+            self.x_axis = None
+            self.y_axis = None
+            self.z_axis = None
+            self._needs_axis_picker = False
+        elif step == CalibrationStep.SELECT_AXES:
+            self._axis_pick_slot = 0
+            self._assign_axes()  # restore smart defaults
+        elif step == CalibrationStep.REST:
             self.noise_samples.clear()
             self._rest_start = time.monotonic()
         elif step == CalibrationStep.NUDGE_FORWARD:
             self.forward_peaks.clear()
+            self._current_sub_peaks.clear()
             self.sub_step = 0
         elif step == CalibrationStep.NUDGE_LEFT:
             self.left_peaks.clear()
+            self._current_sub_peaks.clear()
             self.sub_step = 0
         elif step == CalibrationStep.NUDGE_RIGHT:
             self.right_peaks.clear()
+            self._current_sub_peaks.clear()
             self.sub_step = 0
         elif step == CalibrationStep.SLAP_SAVE:
             self.slap_pairs.clear()
         elif step == CalibrationStep.RESULTS:
             self.results = None
             self._results_computed = False
-        elif step == CalibrationStep.SELECT_AXES:
-            self.x_axis = None
-            self.y_axis = None
-            self.z_axis = None
-            self._axis_pick_slot = 0
 
     # -----------------------------------------------------------------------
     # Render
     # -----------------------------------------------------------------------
 
     def render(self) -> None:
+        w = self.screen.get_width()
+        h = self.screen.get_height()
         self.screen.fill(BG_COLOR)
 
-        top_h = int(WINDOW_HEIGHT * TOP_ZONE_RATIO)
+        top_h = int(h * TOP_ZONE_RATIO)
         bot_y = top_h
-        bot_h = WINDOW_HEIGHT - top_h
+        bot_h = h - top_h
 
         # Divider line between zones
-        pygame.draw.line(self.screen, DIM_COLOR, (0, bot_y), (WINDOW_WIDTH, bot_y), 1)
+        pygame.draw.line(self.screen, DIM_COLOR, (0, bot_y), (w, bot_y), 1)
 
         # Top zone: step-specific content
-        top_clip = pygame.Rect(0, 0, WINDOW_WIDTH, top_h)
+        top_clip = pygame.Rect(0, 0, w, top_h)
         self.screen.set_clip(top_clip)
         self._render_top_zone(top_h)
         self.screen.set_clip(None)
 
         # Bottom zone: sensor visualization
-        bot_clip = pygame.Rect(0, bot_y, WINDOW_WIDTH, bot_h)
+        bot_clip = pygame.Rect(0, bot_y, w, bot_h)
         self.screen.set_clip(bot_clip)
         self._render_bottom_zone(bot_y, bot_h)
         self.screen.set_clip(None)
@@ -528,13 +624,14 @@ class CalibrationApp:
         # Status message overlay (bottom of screen)
         if self._status_msg:
             surf = self.font_small.render(self._status_msg, True, PEAK_COLOR)
-            self.screen.blit(surf, (10, WINDOW_HEIGHT - 20))
+            self.screen.blit(surf, (10, h - 20))
 
     # --- Top zone dispatch ---
 
     def _render_top_zone(self, top_h: int) -> None:
         dispatch = {
             CalibrationStep.SELECT_DEVICE: self._render_select_device,
+            CalibrationStep.SELECT_SENSOR_TYPE: self._render_select_sensor_type,
             CalibrationStep.SELECT_AXES: self._render_select_axes,
             CalibrationStep.REST: self._render_rest,
             CalibrationStep.NUDGE_FORWARD: self._render_nudge,
@@ -550,6 +647,7 @@ class CalibrationApp:
     # --- SELECT_DEVICE ---
 
     def _render_select_device(self, top_h: int) -> None:
+        w = self.screen.get_width()
         self._draw_title("Select Input Device")
 
         if not self.devices:
@@ -560,64 +658,151 @@ class CalibrationApp:
                 row_y = 80 + i * 36
                 is_hover = i == self.device_cursor
                 color = ACCENT_COLOR if is_hover else TEXT_COLOR
-                bg_rect = pygame.Rect(18, row_y - 2, WINDOW_WIDTH - 36, 32)
+                bg_rect = pygame.Rect(18, row_y - 2, w - 36, 32)
                 if is_hover:
                     pygame.draw.rect(self.screen, (50, 60, 80), bg_rect, border_radius=4)
                 label = f"  {i + 1}. {dev.name}"
                 surf = self.font_med.render(label, True, color)
                 self.screen.blit(surf, (22, row_y + 4))
 
+        if not _HID_AVAILABLE:
+            note = self.font_small.render(
+                "(hidapi not installed — OpenPinDev support disabled)", True, DIM_COLOR
+            )
+            self.screen.blit(note, (20, top_h - note.get_height() - 28))
+
         hint = "[↑/↓] Navigate  [Enter] Select  [F5] Rescan  [ESC] Quit"
+        self._draw_hint(hint, top_h)
+
+    # --- SELECT_SENSOR_TYPE ---
+
+    def _render_select_sensor_type(self, top_h: int) -> None:
+        w = self.screen.get_width()
+        self._draw_title("Sensor Type")
+
+        options = ["Acceleration", "Velocity"]
+        descriptions = [
+            "Default for most accelerometers",
+            "Used by OpenPinDev / Pinscape",
+        ]
+
+        for i, (opt, desc) in enumerate(zip(options, descriptions)):
+            row_y = 80 + i * 48
+            is_hover = i == self._sensor_type_cursor
+            color = ACCENT_COLOR if is_hover else TEXT_COLOR
+            bg_rect = pygame.Rect(18, row_y - 2, w - 36, 42)
+            if is_hover:
+                pygame.draw.rect(self.screen, (50, 60, 80), bg_rect, border_radius=4)
+            label = f"  {i + 1}. {opt}"
+            surf = self.font_med.render(label, True, color)
+            self.screen.blit(surf, (22, row_y + 4))
+            desc_surf = self.font_small.render(f"       {desc}", True, DIM_COLOR)
+            self.screen.blit(desc_surf, (22, row_y + 26))
+
+        hint = "[↑/↓] Navigate  [1/2] Quick select  [Enter] Confirm  [Backspace] Back"
         self._draw_hint(hint, top_h)
 
     # --- SELECT_AXES ---
 
     def _render_select_axes(self, top_h: int) -> None:
-        self._draw_title("Select Axes")
+        w = self.screen.get_width()
+        self._draw_title("Confirm Axes")
 
         if self.selected_device is None:
             return
 
+        # Show current X/Y assignments prominently
+        x_label = self.x_axis if self.x_axis else "(none)"
+        y_label = self.y_axis if self.y_axis else "(none)"
+        x_surf = self.font_med.render(f"X axis: {x_label}  \u2713", True, BAR_POS_COLOR)
+        y_surf = self.font_med.render(f"Y axis: {y_label}  \u2713", True, BAR_POS_COLOR)
+        self.screen.blit(x_surf, (20, 44))
+        self.screen.blit(y_surf, (20, 68))
+
+        # Instruction line
+        instr = self.font_small.render(
+            "Defaults look correct? [Enter] to continue, or click/press number to change",
+            True, DIM_COLOR,
+        )
+        self.screen.blit(instr, (20, 96))
+
+        # Axis list with live value bars
         axis_names = list(self.selected_device.get_axes().keys())
+        bar_w = int((w - 200) * 0.5)
+        bar_h = 16
 
-        # Selection state header
-        x_label = f"X axis: {self.x_axis} ✓" if self.x_axis else "X axis: (select below)"
-        y_label = f"Y axis: {self.y_axis} ✓" if self.y_axis else "Y axis: (select below)"
-        x_color = BAR_POS_COLOR if self.x_axis else DIM_COLOR
-        y_color = BAR_POS_COLOR if self.y_axis else DIM_COLOR
-        self.screen.blit(self.font_med.render(x_label, True, x_color), (20, 50))
-        self.screen.blit(self.font_med.render(y_label, True, y_color), (300, 50))
+        slot_labels = ["(picking X)", "(picking Y)"]
+        picking_hint = slot_labels[self._axis_pick_slot] if self.x_axis and self.y_axis is None else ""
 
-        slot_name = "X" if self._axis_pick_slot == 0 else "Y"
-        prompt = f"Click or press number to select {slot_name} axis:"
-        self.screen.blit(self.font_small.render(prompt, True, ACCENT_COLOR), (20, 76))
-
-        bar_w = 200
         for i, name in enumerate(axis_names):
-            row_y = 96 + i * 36
-            val = self.selected_device.get_axes().get(name, 0.0)
+            row_y = 120 + i * 36
+            val = self._read_axis(name)
 
-            # Highlight if already selected
-            if name in (self.x_axis, self.y_axis):
-                pygame.draw.rect(self.screen, (50, 70, 50), pygame.Rect(18, row_y - 2, WINDOW_WIDTH - 36, 32), border_radius=3)
+            # Highlight rows matching current X or Y selection
+            is_x = name == self.x_axis
+            is_y = name == self.y_axis
+            if is_x or is_y:
+                bg_rect = pygame.Rect(18, row_y - 2, w - 36, 32)
+                pygame.draw.rect(self.screen, (40, 60, 50), bg_rect, border_radius=4)
 
-            # Number label
-            num_surf = self.font_med.render(f"{i + 1}. {name:<14}", True, TEXT_COLOR)
-            self.screen.blit(num_surf, (22, row_y + 4))
+            num_surf = self.font_small.render(f"{i + 1}.", True, DIM_COLOR)
+            self.screen.blit(num_surf, (20, row_y + 2))
 
-            # Value bar
-            bar_x = 220
-            self._draw_axis_bar(bar_x, row_y + 8, bar_w, 16, val)
+            name_color = BAR_POS_COLOR if (is_x or is_y) else TEXT_COLOR
+            tag = "  [X]" if is_x else ("  [Y]" if is_y else "")
+            name_surf = self.font_small.render(f"{name}{tag}", True, name_color)
+            self.screen.blit(name_surf, (42, row_y + 2))
 
-            # Numeric value
+            self._draw_axis_bar(160, row_y, bar_w, bar_h, val)
+
             val_surf = self.font_small.render(f"{val:+.3f}", True, TEXT_COLOR)
-            self.screen.blit(val_surf, (bar_x + bar_w + 8, row_y + 6))
+            self.screen.blit(val_surf, (160 + bar_w + 8, row_y + 2))
 
-        self._draw_hint("[Click or 1-9] Pick axis  [Backspace] Back", top_h)
+        if picking_hint:
+            ph_surf = self.font_small.render(picking_hint, True, PEAK_COLOR)
+            self.screen.blit(ph_surf, (20, 120 + len(axis_names) * 36 + 4))
+
+        hint_parts = "[Enter/Space] Confirm"
+        if axis_names:
+            hint_parts += "  [1-9] Reassign axes"
+        hint_parts += "  [Backspace] Back"
+        self._draw_hint(hint_parts, top_h)
+
+    def _keydown_select_axes(self, key: int) -> None:
+        if self.selected_device is None:
+            return
+        axis_names = list(self.selected_device.get_axes().keys())
+        if key in (pygame.K_RETURN, pygame.K_SPACE):
+            # Confirm current selection and advance
+            if self.x_axis and self.y_axis:
+                self.advance_step()
+        elif pygame.K_1 <= key <= pygame.K_9:
+            idx = key - pygame.K_1
+            if idx < len(axis_names):
+                self._pick_axis(axis_names[idx])
+
+    def _pick_axis(self, axis_name: str) -> None:
+        if self._axis_pick_slot == 0:
+            self.x_axis = axis_name
+            self._axis_pick_slot = 1
+        elif self._axis_pick_slot == 1:
+            if axis_name == self.x_axis:
+                self._status_msg = "Y axis must differ from X axis"
+                return
+            self.y_axis = axis_name
+            # Auto-pick Z as first axis not used by X or Y
+            if self.selected_device:
+                self.z_axis = None
+                for name in self.selected_device.get_axes():
+                    if name not in (self.x_axis, self.y_axis):
+                        self.z_axis = name
+                        break
+            self._axis_pick_slot = 0  # reset for potential re-pick
 
     # --- REST ---
 
     def _render_rest(self, top_h: int) -> None:
+        w = self.screen.get_width()
         self._draw_title("Measuring Noise Floor")
 
         msg = self.font_med.render("Keep hands off the table!", True, PEAK_COLOR)
@@ -626,8 +811,7 @@ class CalibrationApp:
         elapsed = time.monotonic() - self._rest_start
         progress = min(elapsed / REST_DURATION_S, 1.0)
 
-        # Countdown bar
-        bar_x, bar_y, bar_w, bar_h = 40, 100, WINDOW_WIDTH - 80, 28
+        bar_x, bar_y, bar_w, bar_h = 40, 100, w - 80, 28
         pygame.draw.rect(self.screen, (60, 60, 70), pygame.Rect(bar_x, bar_y, bar_w, bar_h), border_radius=5)
         fill_w = int(bar_w * progress)
         if fill_w > 0:
@@ -644,6 +828,8 @@ class CalibrationApp:
     # --- NUDGE_FORWARD/LEFT/RIGHT ---
 
     def _render_nudge(self, top_h: int) -> None:
+        w = self.screen.get_width()
+        h = self.screen.get_height()
         step_titles = {
             CalibrationStep.NUDGE_FORWARD: "Nudge FORWARD",
             CalibrationStep.NUDGE_LEFT: "Nudge LEFT",
@@ -655,68 +841,93 @@ class CalibrationApp:
         # Flash overlay when a peak just arrived
         if self._peak_flash_timer > 0:
             alpha = int(180 * (self._peak_flash_timer / self._peak_flash_duration))
-            flash_surf = pygame.Surface((WINDOW_WIDTH, int(WINDOW_HEIGHT * TOP_ZONE_RATIO)), pygame.SRCALPHA)
+            flash_surf = pygame.Surface((w, int(h * TOP_ZONE_RATIO)), pygame.SRCALPHA)
             flash_surf.fill((255, 220, 80, alpha))
             self.screen.blit(flash_surf, (0, 0))
 
-        # Sub-step instruction with increasing visual weight
+        # Sub-step label: increasing visual weight for gentle/medium/sharp
         sub_labels = ["Gently", "Medium", "Sharply!"]
-        sub_sizes = [22, 26, 34]
-        sub_colors = [DIM_COLOR, TEXT_COLOR, PEAK_COLOR]
+        sub_colors = [TEXT_COLOR, ACCENT_COLOR, PEAK_COLOR]
+        sub_sizes = [20, 22, 26]
+        sub_label = sub_labels[self.sub_step]
+        sub_color = sub_colors[self.sub_step]
+        sub_font = pygame.font.SysFont("monospace", sub_sizes[self.sub_step])
+        sub_surf = sub_font.render(sub_label, True, sub_color)
+        self.screen.blit(sub_surf, (20, 50))
 
-        label_text = sub_labels[self.sub_step]
-        font = pygame.font.SysFont("monospace", sub_sizes[self.sub_step], bold=(self.sub_step == 2))
-        label_surf = font.render(label_text, True, sub_colors[self.sub_step])
-        self.screen.blit(label_surf, (40, 68))
-
-        # Progress dots
-        dots_y = 120
-        dot_r = 10
-        dot_spacing = 36
-        dots_x_start = 40
-        peak_counts = {
-            CalibrationStep.NUDGE_FORWARD: len(self.forward_peaks),
-            CalibrationStep.NUDGE_LEFT: len(self.left_peaks),
-            CalibrationStep.NUDGE_RIGHT: len(self.right_peaks),
-        }
-        completed = peak_counts.get(self.step, 0)
+        # Progress dots: 3 dots for 3 sub-steps
+        dot_x = 20
+        dot_y = 88
+        dot_r = 7
+        dot_gap = 22
         for i in range(3):
-            cx = dots_x_start + i * dot_spacing
-            if i < completed:
-                pygame.draw.circle(self.screen, PEAK_COLOR, (cx, dots_y), dot_r)
+            cx = dot_x + i * dot_gap + dot_r
+            if i < self.sub_step:
+                # Completed sub-step: filled
+                pygame.draw.circle(self.screen, BAR_POS_COLOR, (cx, dot_y), dot_r)
+            elif i == self.sub_step:
+                # Current sub-step: outlined + bright
+                pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r)
+                pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r, 2)
             else:
-                pygame.draw.circle(self.screen, DIM_COLOR, (cx, dots_y), dot_r, 2)
+                # Future sub-step: dim outline
+                pygame.draw.circle(self.screen, DIM_COLOR, (cx, dot_y), dot_r, 2)
+
+        # Peak count for current sub-step
+        sub_count = len(self._current_sub_peaks)
+        count_surf = self.font_med.render(
+            f"{sub_count} peak{'s' if sub_count != 1 else ''} detected", True, ACCENT_COLOR
+        )
+        self.screen.blit(count_surf, (20 + 3 * dot_gap + dot_r * 2 + 6, dot_y - 8))
+
+        # Last peak magnitude
+        if self._last_peak is not None:
+            mag = max(abs(self._last_peak.peak_ax), abs(self._last_peak.peak_ay))
+            mag_surf = self.font_small.render(f"Last peak magnitude: {mag:.3f}", True, PEAK_COLOR)
+            self.screen.blit(mag_surf, (20, 110))
+
+        # Advance prompt
+        if sub_count >= 1:
+            ready_surf = self.font_med.render("[Enter] Next", True, BAR_POS_COLOR)
+            self.screen.blit(ready_surf, (20, 134))
+        else:
+            waiting_surf = self.font_small.render("(waiting for first peak...)", True, DIM_COLOR)
+            self.screen.blit(waiting_surf, (20, 134))
 
         self._draw_hint("[R] Retry  [Backspace] Back", top_h)
 
     # --- SLAP_SAVE ---
 
     def _render_slap_save(self, top_h: int) -> None:
+        w = self.screen.get_width()
+        h = self.screen.get_height()
+
         self._draw_title("Slap Save")
 
         if self._peak_flash_timer > 0:
             alpha = int(180 * (self._peak_flash_timer / self._peak_flash_duration))
-            flash_surf = pygame.Surface((WINDOW_WIDTH, int(WINDOW_HEIGHT * TOP_ZONE_RATIO)), pygame.SRCALPHA)
+            flash_surf = pygame.Surface((w, int(h * TOP_ZONE_RATIO)), pygame.SRCALPHA)
             flash_surf.fill((255, 220, 80, alpha))
             self.screen.blit(flash_surf, (0, 0))
 
-        instr = self.font_med.render("Quick hit: LEFT then RIGHT", True, TEXT_COLOR)
-        self.screen.blit(instr, (20, 62))
+        instr = self.font_med.render("Quick hit: LEFT then RIGHT (or RIGHT then LEFT)", True, TEXT_COLOR)
+        self.screen.blit(instr, (20, 54))
 
         count = len(self.slap_pairs)
-        progress_text = f"{count} of 3"
-        prog_surf = self.font_large.render(progress_text, True, ACCENT_COLOR)
-        self.screen.blit(prog_surf, (20, 100))
+        count_surf = self.font_med.render(f"{count} pair{'s' if count != 1 else ''} detected", True, ACCENT_COLOR)
+        self.screen.blit(count_surf, (20, 86))
 
-        # Progress dots
-        dot_r = 10
-        dot_spacing = 36
-        for i in range(3):
-            cx = 40 + i * dot_spacing
-            if i < count:
-                pygame.draw.circle(self.screen, BAR_POS_COLOR, (cx, 148), dot_r)
-            else:
-                pygame.draw.circle(self.screen, DIM_COLOR, (cx, 148), dot_r, 2)
+        if self._last_peak is not None and self.step == CalibrationStep.SLAP_SAVE:
+            mag = max(abs(self._last_peak.peak_ax), abs(self._last_peak.peak_ay))
+            mag_surf = self.font_small.render(f"Last peak magnitude: {mag:.3f}", True, PEAK_COLOR)
+            self.screen.blit(mag_surf, (20, 114))
+
+        if count >= 1:
+            ready_surf = self.font_med.render("[Enter] Next when ready", True, BAR_POS_COLOR)
+            self.screen.blit(ready_surf, (20, 142))
+        else:
+            waiting_surf = self.font_small.render("(waiting for first slap pair...)", True, DIM_COLOR)
+            self.screen.blit(waiting_surf, (20, 142))
 
         self._draw_hint("[R] Retry  [Backspace] Back", top_h)
 
@@ -746,6 +957,9 @@ class CalibrationApp:
             self.screen.blit(surf, (20, y))
             y += line_h
 
+        draw_line(f"Sensor Type: {self.sensor_type}", TEXT_COLOR, 18)
+        y += 4
+
         # X sensor
         draw_line("Nudge X Sensor:", ACCENT_COLOR, 20)
         draw_line(f"  Dead Zone:  {self.results.get('dead_zone_x', 0.0) * 100:.1f}%")
@@ -753,7 +967,7 @@ class CalibrationApp:
         draw_line(f"  Limit:      {self.results.get('limit_x', 0.0):.2f}")
         draw_line(f"  Reversed:   {'Yes' if self.results.get('reversed_x', False) else 'No'}")
 
-        y += 4  # small gap
+        y += 4
 
         # Y sensor
         draw_line("Nudge Y Sensor:", ACCENT_COLOR, 20)
@@ -767,7 +981,6 @@ class CalibrationApp:
         orientation = self.results.get("orientation_deg", 0.0)
         draw_line(f"Orientation: {orientation:.1f}\u00b0", TEXT_COLOR, 20)
 
-        # Warnings
         warnings = self.results.get("warnings", [])
         for w in warnings:
             draw_line(f"  WARNING: {w}", PEAK_COLOR, 16)
@@ -779,38 +992,33 @@ class CalibrationApp:
     # -----------------------------------------------------------------------
 
     def _render_bottom_zone(self, bot_y: int, bot_h: int) -> None:
+        w = self.screen.get_width()
         margin = 10
         bar_section_h = min(90, bot_h // 2)
 
-        # Three axis bars
         axes_info = [
             (self.x_axis, "X", TEXT_COLOR),
             (self.y_axis, "Y", TEXT_COLOR),
             (self.z_axis, "Z", DIM_COLOR),
         ]
         bar_h = 18
-        bar_w = int((WINDOW_WIDTH - 120) * 0.55)
-        bar_cx = 60 + bar_w // 2  # center x of bar area
+        bar_w = int((w - 120) * 0.55)
 
         for i, (ax_name, label, color) in enumerate(axes_info):
             by = bot_y + margin + i * (bar_h + 8)
             val = self._read_axis(ax_name) if ax_name else 0.0
 
-            # Label
             lbl_surf = self.font_small.render(f"{label}:", True, color)
             self.screen.blit(lbl_surf, (margin, by + 2))
 
-            # Bar
             self._draw_axis_bar(60, by, bar_w, bar_h, val, dim=(color == DIM_COLOR))
 
-            # Value
             val_surf = self.font_small.render(f"{val:+.3f}", True, color)
             self.screen.blit(val_surf, (60 + bar_w + 8, by + 2))
 
-        # Waveform plot below bars
         wave_y = bot_y + bar_section_h + 4
         wave_h = bot_h - bar_section_h - margin * 2
-        wave_w = WINDOW_WIDTH - margin * 2
+        wave_w = w - margin * 2
         if wave_h > 20:
             self._render_waveform(margin, wave_y, wave_w, wave_h)
 
@@ -823,13 +1031,10 @@ class CalibrationApp:
         value: float,
         dim: bool = False,
     ) -> None:
-        """Draw a zero-centered horizontal bar for a single axis value."""
         cx = x + w // 2
 
-        # Background track
         pygame.draw.rect(self.screen, (50, 50, 60), pygame.Rect(x, y, w, h), border_radius=3)
 
-        # Filled portion
         clamped = max(-1.0, min(1.0, value))
         fill_w = int(abs(clamped) * (w // 2))
         if fill_w > 0:
@@ -841,19 +1046,13 @@ class CalibrationApp:
                 color = BAR_NEG_COLOR if not dim else (100, 40, 40)
             pygame.draw.rect(self.screen, color, fill_rect, border_radius=2)
 
-        # Center tick
         pygame.draw.line(self.screen, DIM_COLOR, (cx, y), (cx, y + h - 1))
-
-        # Border
         pygame.draw.rect(self.screen, DIM_COLOR, pygame.Rect(x, y, w, h), 1, border_radius=3)
 
     def _render_waveform(self, x: int, y: int, w: int, h: int) -> None:
-        """Render scrolling X/Y waveform plot."""
-        # Background
         pygame.draw.rect(self.screen, (25, 25, 35), pygame.Rect(x, y, w, h))
         pygame.draw.rect(self.screen, DIM_COLOR, pygame.Rect(x, y, w, h), 1)
 
-        # Zero line
         mid_y = y + h // 2
         pygame.draw.line(self.screen, (60, 60, 70), (x, mid_y), (x + w, mid_y))
 
@@ -866,37 +1065,30 @@ class CalibrationApp:
             sy = mid_y - int(val * (h // 2 - 2))
             return sx, sy
 
-        # X axis waveform (blue)
         x_pts = [to_screen(i, clamp(s[1])) for i, s in enumerate(samples)]
         if len(x_pts) >= 2:
             pygame.draw.lines(self.screen, (80, 140, 220), False, x_pts, 1)
 
-        # Y axis waveform (green)
         y_pts = [to_screen(i, clamp(s[2])) for i, s in enumerate(samples)]
         if len(y_pts) >= 2:
             pygame.draw.lines(self.screen, (80, 200, 100), False, y_pts, 1)
 
-        # Detected peaks as yellow dots
         if samples:
             t_start = samples[0][0]
             t_end = samples[-1][0]
             t_range = t_end - t_start
             if t_range > 0:
                 for peak in self.detected_peaks:
-                    # Convert peak timestamp (ms) to seconds for comparison with waveform
                     pt = peak.timestamp_ms / 1000.0
                     if pt < t_start or pt > t_end:
                         continue
                     norm = (pt - t_start) / t_range
                     px = x + int(norm * (w - 1))
-                    pv_x = peak.peak_ax
-                    pv_y = peak.peak_ay
-                    py_x = mid_y - int(clamp(pv_x) * (h // 2 - 2))
-                    py_y = mid_y - int(clamp(pv_y) * (h // 2 - 2))
+                    py_x = mid_y - int(clamp(peak.peak_ax) * (h // 2 - 2))
+                    py_y = mid_y - int(clamp(peak.peak_ay) * (h // 2 - 2))
                     pygame.draw.circle(self.screen, PEAK_COLOR, (px, py_x), 4)
                     pygame.draw.circle(self.screen, PEAK_COLOR, (px, py_y), 4)
 
-        # Legend
         lx = x + 4
         ly = y + 3
         pygame.draw.line(self.screen, (80, 140, 220), (lx, ly + 5), (lx + 14, ly + 5), 2)
@@ -913,6 +1105,8 @@ class CalibrationApp:
             return "No results available."
         r = self.results
         lines = ["VPX Nudge Calibration Results", "=" * 34, ""]
+        lines.append(f"Sensor Type: {self.sensor_type}")
+        lines.append("")
         lines += [
             "Nudge X Sensor:",
             f"  Dead Zone:  {r.get('dead_zone_x', 0.0) * 100:.1f}%",
@@ -980,7 +1174,6 @@ class CalibrationApp:
 
 
 def clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
-    """Clamp value to [lo, hi]."""
     return max(lo, min(hi, v))
 
 

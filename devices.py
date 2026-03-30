@@ -179,18 +179,22 @@ def enumerate_devices() -> list[InputDevice]:
     for i in range(pygame.joystick.get_count()):
         devices.append(SDLDevice(i))
 
+    print(f"[devices] hidapi available: {_HID_AVAILABLE}")
+
     if _HID_AVAILABLE:
         try:
-            for info in hidapi.enumerate(0, 0):
-                if (
-                    info.get("usage_page") == _OPD_USAGE_PAGE
-                    and info.get("usage") == _OPD_USAGE
-                ):
+            all_hid = list(hidapi.enumerate(0, 0))
+            print(f"[devices] HID devices enumerated: {len(all_hid)}")
+            for info in all_hid:
+                up = info.get("usage_page")
+                u = info.get("usage")
+                print(f"[devices]   usage_page=0x{up:04X} usage=0x{u:04X} name={info.get('product_string', '')!r}")
+                if up == _OPD_USAGE_PAGE and u == _OPD_USAGE:
                     try:
                         devices.append(OpenPinDevDevice(info))
-                    except OSError:
-                        pass
-        except Exception:
-            pass
+                    except OSError as exc:
+                        print(f"[devices]   OPD device found but failed to open: {exc}")
+        except Exception as exc:
+            print(f"[devices] HID enumeration error: {exc}")
 
     return devices
