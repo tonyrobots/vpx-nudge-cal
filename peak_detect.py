@@ -136,8 +136,8 @@ class PeakDetector:
 # ---------------------------------------------------------------------------
 
 _DEAD_ZONE_CAP = 0.3
-_GAIN_CAP = 5.0
-_LIMIT_CAP = 10.0
+_GAIN_CAP = 25.0
+_LIMIT_CAP = 100.0
 
 
 def _apply_dead_zone(raw: float, dz: float) -> float:
@@ -152,6 +152,7 @@ def compute_calibration(
     forward_peaks: list[Peak],
     left_peaks: list[Peak],
     right_peaks: list[Peak],
+    target_output: float = 3.0,
 ) -> dict:
     """
     Derive VPX nudge calibration parameters from collected measurements.
@@ -184,6 +185,8 @@ def compute_calibration(
 
     # 2. Axis inversion
     mean_left_ax = sum(p.peak_ax for p in left_peaks) / len(left_peaks) if left_peaks else 0.0
+    # VPX convention: a left nudge should produce negative X.
+    # If the sensor reads positive X for a left nudge, the axis is reversed.
     reversed_x = mean_left_ax > 0.0
 
     mean_forward_ay = sum(p.peak_ay for p in forward_peaks) / len(forward_peaks) if forward_peaks else 0.0
@@ -207,8 +210,9 @@ def compute_calibration(
     else:
         mean_dir_y = 0.0
 
-    gain_x = min(1.0 / mean_dir_x, _GAIN_CAP) if mean_dir_x > 0.0 else _GAIN_CAP
-    gain_y = min(1.0 / mean_dir_y, _GAIN_CAP) if mean_dir_y > 0.0 else _GAIN_CAP
+    gain_x = min(target_output / mean_dir_x, _GAIN_CAP) if mean_dir_x > 0.0 else _GAIN_CAP
+    gain_y = min(target_output / mean_dir_y, _GAIN_CAP) if mean_dir_y > 0.0 else _GAIN_CAP
+    debug_lines.append(f"Target output: {target_output}")
     debug_lines.append(f"Mean directional (after DZ): X={mean_dir_x:.4f}  Y={mean_dir_y:.4f}")
     debug_lines.append(f"Gain:    X={gain_x:.4f} ({gain_x*100:.1f}%)  Y={gain_y:.4f} ({gain_y*100:.1f}%)")
 

@@ -80,7 +80,11 @@ STEP_ORDER = [
 
 
 class CalibrationApp:
-    def __init__(self):
+    def __init__(self, target_output: float = 3.0, long_test: bool = False):
+        self.target_output = target_output
+        self.long_test = long_test
+        self._num_sub_steps = 3 if long_test else 1
+
         # --- display ---
         self.screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT), pygame.RESIZABLE)
         pygame.display.set_caption("VPX Nudge Calibration Tool")
@@ -262,7 +266,7 @@ class CalibrationApp:
         direction_list = self._current_nudge_peaks()
         direction_list.extend(self._current_sub_peaks)
         self._current_sub_peaks.clear()
-        if self.sub_step < 2:
+        if self.sub_step < self._num_sub_steps - 1:
             self.sub_step += 1
             self._last_peak = None
         else:
@@ -493,6 +497,7 @@ class CalibrationApp:
                     forward_peaks=self.forward_peaks,
                     left_peaks=self.left_peaks,
                     right_peaks=self.right_peaks,
+                    target_output=self.target_output,
                 )
             except Exception as exc:
                 self.results = {"error": str(exc)}
@@ -805,60 +810,88 @@ class CalibrationApp:
         w = self.screen.get_width()
         h = self.screen.get_height()
         step_titles = {
-            CalibrationStep.NUDGE_FORWARD: "Nudge FORWARD",
-            CalibrationStep.NUDGE_LEFT: "Nudge LEFT",
-            CalibrationStep.NUDGE_RIGHT: "Nudge RIGHT",
+            CalibrationStep.NUDGE_FORWARD: "Nudge FORWARD (push straight toward the screen)",
+            CalibrationStep.NUDGE_LEFT: "Nudge from the LEFT (push toward the right)",
+            CalibrationStep.NUDGE_RIGHT: "Nudge from the RIGHT (push toward the left)",
         }
         title = step_titles.get(self.step, "Nudge")
+
+        # Determine blanking state
+        is_blanking = self._peak_detector is not None and self._peak_detector.is_blanking
+        now_ms = int(time.monotonic() * 1000)
+
+        # Background color: red=blanking, green=ready
+        if is_blanking:
+            bg_color = (80, 10, 10)
+        else:
+            bg_color = (10, 60, 10)
+        pygame.draw.rect(self.screen, bg_color, pygame.Rect(0, 0, w, top_h))
+
         self._draw_title(title)
 
         # Flash overlay when a peak just arrived
         if self._peak_flash_timer > 0:
             alpha = int(180 * (self._peak_flash_timer / self._peak_flash_duration))
-            flash_surf = pygame.Surface((w, int(h * TOP_ZONE_RATIO)), pygame.SRCALPHA)
+            flash_surf = pygame.Surface((w, top_h), pygame.SRCALPHA)
             flash_surf.fill((255, 220, 80, alpha))
             self.screen.blit(flash_surf, (0, 0))
 
-        # Sub-step label: increasing visual weight for gentle/medium/sharp
-        sub_labels = ["Gently", "Medium", "Sharply!"]
-        sub_colors = [TEXT_COLOR, ACCENT_COLOR, PEAK_COLOR]
-        sub_sizes = [20, 22, 26]
+        # Big WAIT / GO indicator
+        font_status = pygame.font.SysFont("monospace", 52, bold=True)
+        if is_blanking:
+            remaining = self._peak_detector.blanking_remaining_ms(now_ms)
+            status_text = f"WAIT  ({remaining / 1000:.1f}s)"
+            status_color = (255, 80, 80)
+        else:
+            status_text = "NUDGE NOW"
+            status_color = (80, 255, 80)
+        status_surf = font_status.render(status_text, True, status_color)
+        status_x = w // 2 - status_surf.get_width() // 2
+        status_y = top_h // 2 - status_surf.get_height() // 2
+        self.screen.blit(status_surf, (status_x, status_y))
+
+        # Sub-step label
+        if self.long_test:
+            sub_labels = ["Gently", "Medium", "Sharply!"]
+            sub_colors = [TEXT_COLOR, ACCENT_COLOR, PEAK_COLOR]
+            sub_sizes  = [20, 22, 26]
+        else:
+            sub_labels = ["Average nudge"]
+            sub_colors = [ACCENT_COLOR]
+            sub_sizes  = [22]
         sub_label = sub_labels[self.sub_step]
         sub_color = sub_colors[self.sub_step]
         sub_font = pygame.font.SysFont("monospace", sub_sizes[self.sub_step])
         sub_surf = sub_font.render(sub_label, True, sub_color)
         self.screen.blit(sub_surf, (20, 50))
 
-        # Progress dots: 3 dots for 3 sub-steps
-        dot_x = 20
+        # Progress dots (long test only)
         dot_y = 88
         dot_r = 7
         dot_gap = 22
-        for i in range(3):
-            cx = dot_x + i * dot_gap + dot_r
-            if i < self.sub_step:
-                # Completed sub-step: filled
-                pygame.draw.circle(self.screen, BAR_POS_COLOR, (cx, dot_y), dot_r)
-            elif i == self.sub_step:
-                # Current sub-step: outlined + bright
-                pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r)
-                pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r, 2)
-            else:
-                # Future sub-step: dim outline
-                pygame.draw.circle(self.screen, DIM_COLOR, (cx, dot_y), dot_r, 2)
+        if self.long_test:
+            dot_x = 20
+            for i in range(self._num_sub_steps):
+                cx = dot_x + i * dot_gap + dot_r
+                if i < self.sub_step:
+                    pygame.draw.circle(self.screen, BAR_POS_COLOR, (cx, dot_y), dot_r)
+                elif i == self.sub_step:
+                    pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r)
+                    pygame.draw.circle(self.screen, ACCENT_COLOR, (cx, dot_y), dot_r, 2)
+                else:
+                    pygame.draw.circle(self.screen, DIM_COLOR, (cx, dot_y), dot_r, 2)
 
         # Peak count for current sub-step
         sub_count = len(self._current_sub_peaks)
+        count_x = (20 + self._num_sub_steps * dot_gap + dot_r * 2 + 6) if self.long_test else 20
         count_surf = self.font_med.render(
             f"{sub_count} peak{'s' if sub_count != 1 else ''} detected", True, ACCENT_COLOR
         )
-        self.screen.blit(count_surf, (20 + 3 * dot_gap + dot_r * 2 + 6, dot_y - 8))
+        self.screen.blit(count_surf, (count_x, dot_y - 8))
 
-        # Last peak magnitude
+        # Peak vector arrow (right half of top zone)
         if self._last_peak is not None:
-            mag = max(abs(self._last_peak.peak_ax), abs(self._last_peak.peak_ay))
-            mag_surf = self.font_small.render(f"Last peak magnitude: {mag:.3f}", True, PEAK_COLOR)
-            self.screen.blit(mag_surf, (20, 110))
+            self._draw_peak_arrow(w // 2, top_h, self._last_peak)
 
         # Advance prompt
         if sub_count >= 1:
@@ -917,9 +950,6 @@ class CalibrationApp:
 
         y += 4
 
-        orientation = self.results.get("orientation_deg", 0.0)
-        draw_line(f"Orientation: {orientation:.1f}\u00b0", TEXT_COLOR, 20)
-
         warnings = self.results.get("warnings", [])
         for w in warnings:
             draw_line(f"  WARNING: {w}", PEAK_COLOR, 16)
@@ -960,17 +990,6 @@ class CalibrationApp:
             peak_surf = self.font_small.render(f"pk:{peak_hold:.3f}", True, PEAK_COLOR)
             self.screen.blit(peak_surf, (peak_x, by + 2))
 
-        # Blanking indicator
-        blanking_y = bot_y + margin + len(axes_info) * (bar_h + 8) + 2
-        if self._peak_detector is not None and self._peak_detector.is_blanking:
-            now_ms = int(time.monotonic() * 1000)
-            remaining = self._peak_detector.blanking_remaining_ms(now_ms)
-            blanking_text = f"BLANKING — wait ({remaining}ms remaining)"
-            blanking_surf = self.font_small.render(blanking_text, True, BAR_NEG_COLOR)
-            self.screen.blit(blanking_surf, (margin, blanking_y))
-        elif self._peak_detector is not None:
-            ready_surf = self.font_small.render("Ready — nudge now", True, BAR_POS_COLOR)
-            self.screen.blit(ready_surf, (margin, blanking_y))
 
         wave_y = bot_y + bar_section_h + 4
         wave_h = bot_h - bar_section_h - margin * 2
@@ -1079,7 +1098,6 @@ class CalibrationApp:
             f"  Reversed:   {'Yes' if r.get('reversed_y', False) else 'No'}",
             "",
         ]
-        lines.append(f"Orientation: {self.results.get('orientation_deg', 0.0):.1f}\u00b0")
         warnings = self.results.get("warnings", [])
         if warnings:
             lines.append("")
@@ -1135,6 +1153,58 @@ class CalibrationApp:
     # Drawing helpers
     # -----------------------------------------------------------------------
 
+    def _draw_peak_arrow(self, zone_x: int, zone_h: int, peak: Peak) -> None:
+        """Draw a vector arrow for peak in the region to the right of zone_x."""
+        import math as _math
+        w = self.screen.get_width()
+        zone_w = w - zone_x
+        cx = zone_x + zone_w // 2
+        cy = zone_h // 2
+
+        # Sensor convention: left nudge → -X. Flip X so arrow shows cabinet movement
+        # direction (left nudge → arrow points right). Y was already correct.
+        dx = -peak.peak_ax
+        dy = -peak.peak_ay
+        mag = _math.hypot(dx, dy)
+
+        # Draw crosshair reference
+        pygame.draw.line(self.screen, (60, 70, 60), (zone_x, cy), (w, cy), 1)
+        pygame.draw.line(self.screen, (60, 70, 60), (cx, 16), (cx, zone_h - 16), 1)
+
+        # Axis labels
+        self.screen.blit(self.font_small.render("+X", True, DIM_COLOR), (w - 26, cy - 16))
+        self.screen.blit(self.font_small.render("+Y", True, DIM_COLOR), (cx + 4, 16))
+
+        if mag < 0.001:
+            return
+
+        max_radius = min(zone_w, zone_h) // 2 - 20
+        scale = max_radius  # magnitude 1.0 = max_radius px; can exceed for >1.0
+
+        ex = int(cx + dx * scale)
+        ey = int(cy + dy * scale)
+
+        # Clamp endpoint for display but keep arrowhead at true scaled position
+        arrow_color = PEAK_COLOR
+
+        pygame.draw.line(self.screen, arrow_color, (cx, cy), (ex, ey), 3)
+
+        # Arrowhead
+        angle = _math.atan2(ey - cy, ex - cx)
+        head_len = 14
+        head_angle = 0.45  # radians
+        for side in (head_angle, -head_angle):
+            hx = int(ex - head_len * _math.cos(angle - side))
+            hy = int(ey - head_len * _math.sin(angle - side))
+            pygame.draw.line(self.screen, arrow_color, (ex, ey), (hx, hy), 3)
+
+        # Magnitude label near tip
+        mag_text = f"{mag:.3f}"
+        mag_surf = self.font_small.render(mag_text, True, arrow_color)
+        label_x = ex + 8 if ex < cx + max_radius - 40 else ex - mag_surf.get_width() - 8
+        label_y = ey - mag_surf.get_height() - 4
+        self.screen.blit(mag_surf, (label_x, label_y))
+
     def _draw_title(self, text: str) -> None:
         surf = self.font_large.render(text, True, ACCENT_COLOR)
         self.screen.blit(surf, (10, 8))
@@ -1159,8 +1229,20 @@ def clamp(v: float, lo: float = -1.0, hi: float = 1.0) -> float:
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="VPX Nudge Calibration Tool")
+    parser.add_argument(
+        "--target", type=float, default=3.0,
+        help="Target output value that an average nudge maps to (default: 3.0)",
+    )
+    parser.add_argument(
+        "--longtest", action="store_true",
+        help="Include gentle and sharp nudge sub-steps in addition to average",
+    )
+    args = parser.parse_args()
+
     pygame.init()
-    app = CalibrationApp()
+    app = CalibrationApp(target_output=args.target, long_test=args.longtest)
     app.run()
     pygame.quit()
     sys.exit(0)
