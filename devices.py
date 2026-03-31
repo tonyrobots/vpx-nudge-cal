@@ -116,9 +116,9 @@ class OpenPinDevDevice(InputDevice):
         self._name: str = hid_device_info.get("product_string") or "OpenPinballDevice"
         path: bytes = hid_device_info["path"]
 
-        self._device = hidapi.Device()
+        self._device = hidapi.device()
         self._device.open_path(path)
-        self._device.set_nonblocking(True)
+        self._device.set_nonblocking(1)
 
         self._ax: float = 0.0
         self._ay: float = 0.0

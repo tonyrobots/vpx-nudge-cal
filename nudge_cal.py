@@ -6,10 +6,12 @@ sequence, shows real-time sensor visualization, and computes VPX settings.
 """
 
 import collections
+import os
 import platform
 import subprocess
 import sys
 import time
+from datetime import datetime
 from enum import Enum, auto
 
 import pygame
@@ -17,9 +19,7 @@ import pygame
 from devices import InputDevice, _HID_AVAILABLE, enumerate_devices
 from peak_detect import (
     PeakDetector,
-    SlapSaveDetector,
     Peak,
-    SlapSavePair,
     compute_calibration,
 )
 
@@ -40,7 +40,6 @@ PEAK_COLOR = (255, 220, 80)
 DIM_COLOR = (120, 120, 130)
 
 REST_DURATION_S = 3.0
-TARGET_SLAP_OUTPUT = 1.0
 
 # Layout split between top (instructions) and bottom (sensor viz) zones
 TOP_ZONE_RATIO = 0.60
@@ -59,7 +58,6 @@ class CalibrationStep(Enum):
     NUDGE_FORWARD = auto()
     NUDGE_LEFT = auto()
     NUDGE_RIGHT = auto()
-    SLAP_SAVE = auto()
     RESULTS = auto()
 
 
@@ -72,7 +70,6 @@ STEP_ORDER = [
     CalibrationStep.NUDGE_FORWARD,
     CalibrationStep.NUDGE_LEFT,
     CalibrationStep.NUDGE_RIGHT,
-    CalibrationStep.SLAP_SAVE,
     CalibrationStep.RESULTS,
 ]
 
@@ -125,7 +122,6 @@ class CalibrationApp:
         self.forward_peaks: list[Peak] = []
         self.left_peaks: list[Peak] = []
         self.right_peaks: list[Peak] = []
-        self.slap_pairs: list[SlapSavePair] = []
         self.results: dict | None = None
 
         # --- nudge sub-step tracking (0=gentle, 1=medium, 2=sharp) ---
@@ -140,9 +136,13 @@ class CalibrationApp:
         PEAK_FLASH_DURATION = 0.4
         self._peak_flash_duration = PEAK_FLASH_DURATION
 
+        # --- peak hold: track max absolute value seen per axis ---
+        self._peak_hold_x: float = 0.0
+        self._peak_hold_y: float = 0.0
+        self._peak_hold_z: float = 0.0
+
         # --- detectors (created when axes are known) ---
         self._peak_detector: PeakDetector | None = None
-        self._slap_detector: SlapSaveDetector | None = None
 
         # --- results-entry guard (compute once) ---
         self._results_computed: bool = False
@@ -245,11 +245,6 @@ class CalibrationApp:
             if key in (pygame.K_SPACE, pygame.K_RETURN):
                 self._advance_nudge_sub_step()
 
-        elif self.step == CalibrationStep.SLAP_SAVE:
-            if key in (pygame.K_SPACE, pygame.K_RETURN):
-                if len(self.slap_pairs) >= 1:
-                    self.advance_step()
-
     def _current_nudge_peaks(self) -> list[Peak]:
         """Return the accumulated direction list (all sub-steps so far)."""
         if self.step == CalibrationStep.NUDGE_FORWARD:
@@ -324,38 +319,15 @@ class CalibrationApp:
             self.z_axis = None
             self._needs_axis_picker = False
 
-        elif n <= 4:
-            # 3-4 axes: standard gamepad convention
-            # Acceleration = axes 0/1 (X/Y = left stick)
-            # Velocity = axes 2/3 (Rx/Ry = right stick) if available, else 0/1
-            if self.sensor_type == "Acceleration":
-                self.x_axis = axis_names[0]
-                self.y_axis = axis_names[1]
-                self.z_axis = axis_names[2] if n > 2 else None
-            else:  # Velocity
-                if n >= 4:
-                    self.x_axis = axis_names[2]
-                    self.y_axis = axis_names[3]
-                    self.z_axis = axis_names[0]  # show accel X as diagnostic Z
-                else:
-                    # Only 3 axes, can't distinguish — use first two
-                    self.x_axis = axis_names[0]
-                    self.y_axis = axis_names[1]
-                    self.z_axis = axis_names[2]
-            self._needs_axis_picker = False
-
         else:
-            # 5+ axes: ambiguous mapping, need user to pick
-            # Default guess: same as 4-axis logic
-            if self.sensor_type == "Acceleration":
-                self.x_axis = axis_names[0]
-                self.y_axis = axis_names[1]
-                self.z_axis = axis_names[2] if n > 2 else None
-            else:  # Velocity
-                self.x_axis = axis_names[2] if n > 2 else axis_names[0]
-                self.y_axis = axis_names[3] if n > 3 else axis_names[1]
-                self.z_axis = axis_names[0]
+            # 3+ axes on an SDL device: axis ordering is device-specific
+            # (e.g. axis 3 might be plunger, not accelerometer data).
+            # Default to first two axes but always require user confirmation.
+            self.x_axis = axis_names[0]
+            self.y_axis = axis_names[1]
+            self.z_axis = axis_names[2] if n > 2 else None
             self._needs_axis_picker = True
+            print(f"[cal] SDL device has {n} axes — requiring manual axis selection")
 
     def _keydown_select_device(self, key: int) -> None:
         if key == pygame.K_UP:
@@ -448,8 +420,6 @@ class CalibrationApp:
             CalibrationStep.NUDGE_RIGHT,
         ):
             self._update_nudge()
-        elif self.step == CalibrationStep.SLAP_SAVE:
-            self._update_slap()
         elif self.step == CalibrationStep.RESULTS:
             self._update_results()
 
@@ -460,6 +430,10 @@ class CalibrationApp:
         ay = self._read_axis(self.y_axis)
         az = self._read_axis(self.z_axis)
         self.waveform.append((time.monotonic(), ax, ay, az))
+        # Update peak hold
+        self._peak_hold_x = max(self._peak_hold_x, abs(ax))
+        self._peak_hold_y = max(self._peak_hold_y, abs(ay))
+        self._peak_hold_z = max(self._peak_hold_z, abs(az))
 
     def _read_axis(self, axis_name: str | None) -> float:
         if axis_name is None or self.selected_device is None:
@@ -475,9 +449,12 @@ class CalibrationApp:
         if elapsed >= REST_DURATION_S:
             all_noise = [abs(v) for pair in self.noise_samples for v in pair]
             noise_peak = max(all_noise) if all_noise else 0.01
-            threshold = max(noise_peak * 3, 0.01)
+            threshold = max(noise_peak * 8, 0.02)
+            print(f"[cal] REST complete: {len(self.noise_samples)} samples, noise_peak={noise_peak:.4f}, threshold={threshold:.4f}")
+            print(f"[cal] Selected axes: X={self.x_axis}  Y={self.y_axis}  Z={self.z_axis}")
+            print(f"[cal] Sensor type: {self.sensor_type}")
+            print(f"[cal] Device: {self.selected_device.name if self.selected_device else 'None'}")
             self._peak_detector = PeakDetector(threshold=threshold)
-            self._slap_detector = SlapSaveDetector(threshold=threshold)
             self.advance_step()
 
     def _update_nudge(self) -> None:
@@ -492,21 +469,20 @@ class CalibrationApp:
             self._peak_flash_timer = self._peak_flash_duration
 
     def _store_peak(self, peak: Peak) -> None:
-        # Accumulate into current sub-step buffer; flushed to direction list on sub-step advance
-        self._current_sub_peaks.append(peak)
+        # Keep only the strongest peak per sub-step (replace if new one is bigger)
+        mag = max(abs(peak.peak_ax), abs(peak.peak_ay))
+        if self._current_sub_peaks:
+            best = self._current_sub_peaks[0]
+            best_mag = max(abs(best.peak_ax), abs(best.peak_ay))
+            if mag > best_mag:
+                print(f"[cal] Replacing sub-step peak (mag {best_mag:.4f} → {mag:.4f})")
+                self._current_sub_peaks[0] = peak
+            else:
+                print(f"[cal] Ignoring weaker peak (mag {mag:.4f} < best {best_mag:.4f})")
+        else:
+            self._current_sub_peaks.append(peak)
         # Always add to waveform overlay list
         self.detected_peaks.append(peak)
-
-    def _update_slap(self) -> None:
-        if self._slap_detector is None:
-            return
-        ax = self._read_axis(self.x_axis)
-        ay = self._read_axis(self.y_axis)
-        pair = self._slap_detector.feed(int(time.monotonic() * 1000), ax, ay)
-        if pair is not None:
-            self.slap_pairs.append(pair)
-            self._last_peak = pair.peak2
-            self._peak_flash_timer = self._peak_flash_duration
 
     def _update_results(self) -> None:
         if not self._results_computed:
@@ -517,8 +493,6 @@ class CalibrationApp:
                     forward_peaks=self.forward_peaks,
                     left_peaks=self.left_peaks,
                     right_peaks=self.right_peaks,
-                    slap_pairs=self.slap_pairs,
-                    target_slap_output=TARGET_SLAP_OUTPUT,
                 )
             except Exception as exc:
                 self.results = {"error": str(exc)}
@@ -559,6 +533,9 @@ class CalibrationApp:
         ):
             self.sub_step = 0
             self._current_sub_peaks.clear()
+            self._peak_hold_x = 0.0
+            self._peak_hold_y = 0.0
+            self._peak_hold_z = 0.0
         self._last_peak = None
 
     def _clear_step_data(self, step: CalibrationStep) -> None:
@@ -587,8 +564,6 @@ class CalibrationApp:
             self.right_peaks.clear()
             self._current_sub_peaks.clear()
             self.sub_step = 0
-        elif step == CalibrationStep.SLAP_SAVE:
-            self.slap_pairs.clear()
         elif step == CalibrationStep.RESULTS:
             self.results = None
             self._results_computed = False
@@ -637,7 +612,6 @@ class CalibrationApp:
             CalibrationStep.NUDGE_FORWARD: self._render_nudge,
             CalibrationStep.NUDGE_LEFT: self._render_nudge,
             CalibrationStep.NUDGE_RIGHT: self._render_nudge,
-            CalibrationStep.SLAP_SAVE: self._render_slap_save,
             CalibrationStep.RESULTS: self._render_results,
         }
         fn = dispatch.get(self.step)
@@ -896,41 +870,6 @@ class CalibrationApp:
 
         self._draw_hint("[R] Retry  [Backspace] Back", top_h)
 
-    # --- SLAP_SAVE ---
-
-    def _render_slap_save(self, top_h: int) -> None:
-        w = self.screen.get_width()
-        h = self.screen.get_height()
-
-        self._draw_title("Slap Save")
-
-        if self._peak_flash_timer > 0:
-            alpha = int(180 * (self._peak_flash_timer / self._peak_flash_duration))
-            flash_surf = pygame.Surface((w, int(h * TOP_ZONE_RATIO)), pygame.SRCALPHA)
-            flash_surf.fill((255, 220, 80, alpha))
-            self.screen.blit(flash_surf, (0, 0))
-
-        instr = self.font_med.render("Quick hit: LEFT then RIGHT (or RIGHT then LEFT)", True, TEXT_COLOR)
-        self.screen.blit(instr, (20, 54))
-
-        count = len(self.slap_pairs)
-        count_surf = self.font_med.render(f"{count} pair{'s' if count != 1 else ''} detected", True, ACCENT_COLOR)
-        self.screen.blit(count_surf, (20, 86))
-
-        if self._last_peak is not None and self.step == CalibrationStep.SLAP_SAVE:
-            mag = max(abs(self._last_peak.peak_ax), abs(self._last_peak.peak_ay))
-            mag_surf = self.font_small.render(f"Last peak magnitude: {mag:.3f}", True, PEAK_COLOR)
-            self.screen.blit(mag_surf, (20, 114))
-
-        if count >= 1:
-            ready_surf = self.font_med.render("[Enter] Next when ready", True, BAR_POS_COLOR)
-            self.screen.blit(ready_surf, (20, 142))
-        else:
-            waiting_surf = self.font_small.render("(waiting for first slap pair...)", True, DIM_COLOR)
-            self.screen.blit(waiting_surf, (20, 142))
-
-        self._draw_hint("[R] Retry  [Backspace] Back", top_h)
-
     # --- RESULTS ---
 
     def _render_results(self, top_h: int) -> None:
@@ -994,17 +933,17 @@ class CalibrationApp:
     def _render_bottom_zone(self, bot_y: int, bot_h: int) -> None:
         w = self.screen.get_width()
         margin = 10
-        bar_section_h = min(90, bot_h // 2)
+        bar_section_h = min(110, bot_h // 2)
 
         axes_info = [
-            (self.x_axis, "X", TEXT_COLOR),
-            (self.y_axis, "Y", TEXT_COLOR),
-            (self.z_axis, "Z", DIM_COLOR),
+            (self.x_axis, "X", TEXT_COLOR, self._peak_hold_x),
+            (self.y_axis, "Y", TEXT_COLOR, self._peak_hold_y),
+            (self.z_axis, "Z", DIM_COLOR, self._peak_hold_z),
         ]
         bar_h = 18
-        bar_w = int((w - 120) * 0.55)
+        bar_w = int((w - 200) * 0.50)
 
-        for i, (ax_name, label, color) in enumerate(axes_info):
+        for i, (ax_name, label, color, peak_hold) in enumerate(axes_info):
             by = bot_y + margin + i * (bar_h + 8)
             val = self._read_axis(ax_name) if ax_name else 0.0
 
@@ -1015,6 +954,23 @@ class CalibrationApp:
 
             val_surf = self.font_small.render(f"{val:+.3f}", True, color)
             self.screen.blit(val_surf, (60 + bar_w + 8, by + 2))
+
+            # Peak hold value
+            peak_x = 60 + bar_w + 80
+            peak_surf = self.font_small.render(f"pk:{peak_hold:.3f}", True, PEAK_COLOR)
+            self.screen.blit(peak_surf, (peak_x, by + 2))
+
+        # Blanking indicator
+        blanking_y = bot_y + margin + len(axes_info) * (bar_h + 8) + 2
+        if self._peak_detector is not None and self._peak_detector.is_blanking:
+            now_ms = int(time.monotonic() * 1000)
+            remaining = self._peak_detector.blanking_remaining_ms(now_ms)
+            blanking_text = f"BLANKING — wait ({remaining}ms remaining)"
+            blanking_surf = self.font_small.render(blanking_text, True, BAR_NEG_COLOR)
+            self.screen.blit(blanking_surf, (margin, blanking_y))
+        elif self._peak_detector is not None:
+            ready_surf = self.font_small.render("Ready — nudge now", True, BAR_POS_COLOR)
+            self.screen.blit(ready_surf, (margin, blanking_y))
 
         wave_y = bot_y + bar_section_h + 4
         wave_h = bot_h - bar_section_h - margin * 2
@@ -1129,6 +1085,22 @@ class CalibrationApp:
             lines.append("")
             for w in warnings:
                 lines.append(f"WARNING: {w}")
+
+        # Debug section
+        debug_lines = self.results.get("debug_lines", [])
+        if debug_lines:
+            lines.append("")
+            lines.append("=" * 34)
+            lines.append("Debug Log")
+            lines.append("=" * 34)
+            lines.append(f"Device: {self.selected_device.name if self.selected_device else 'N/A'}")
+            lines.append(f"X Axis: {self.x_axis}")
+            lines.append(f"Y Axis: {self.y_axis}")
+            lines.append(f"Z Axis: {self.z_axis or 'N/A'}")
+            lines.append("")
+            for dl in debug_lines:
+                lines.append(dl)
+
         return "\n".join(lines)
 
     def _copy_results(self) -> None:
@@ -1147,11 +1119,15 @@ class CalibrationApp:
 
     def _save_results(self) -> None:
         text = self._format_results_text()
-        path = "nudge_calibration_results.txt"
+        results_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+        os.makedirs(results_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(results_dir, f"nudge_calibration_{timestamp}.txt")
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text)
             self._status_msg = f"Saved to {path}"
+            print(f"[cal] Results saved to {path}")
         except Exception as exc:
             self._status_msg = f"Save failed: {exc}"
 
